@@ -18,6 +18,22 @@ from evoserve import EventLog, TaskSpec, run, tags
 from evoserve.state import ArchiveState, Candidate, Program, Result
 
 
+_request_tokens = {}  # Candidate -> request -> output tokens, local to each worker process.
+
+
+def execute_with_usage(function, *args, **kwargs):
+    """Return HTTP usage through the native result, including failed generations."""
+    candidate_id = kwargs['tags']['evoserve_candidate']
+    requests = _request_tokens[candidate_id] = {}
+    try:
+        result = function(*args, **kwargs)
+        total = sum(requests.values()) if all(n is not None for n in requests.values()) else None
+        result.token_usage = dict(result.token_usage or {}, output_tokens=total)
+        return result
+    finally:
+        del _request_tokens[candidate_id]
+
+
 def score_of(metrics):
     return metrics.get('combined_score', safe_numeric_average(metrics)) if metrics else None
 
@@ -61,16 +77,16 @@ def build_config(spec):
 
 
 class PoolErrors:
-    """Surface executor failures that native execution reports as candidate errors."""
+    """Account for candidate usage and surface native executor failures."""
     def __init__(self, executor):
         self.executor, self.error = executor, None
 
     def __getattr__(self, name):
         return getattr(self.executor, name)
 
-    def submit(self, *args, **kwargs):
+    def submit(self, function, *args, **kwargs):
         try:
-            future = self.executor.submit(*args, **kwargs)
+            future = self.executor.submit(execute_with_usage, function, *args, **kwargs)
         except BrokenExecutor as error:
             self.error = error
             raise
@@ -124,7 +140,8 @@ class OpenEvolveSteps:
                 raise self.controller.executor.error
             return Result(candidate.id, score_of(result.metrics), result.admitted, result.error,
                           result.generation_wall_time_seconds, result.evaluation_time_seconds,
-                          result.metrics, result.child.id if result.child else None, result.admitted_at, result.artifacts)
+                          result.metrics, result.child.id if result.child else None, result.admitted_at, result.artifacts,
+                          output_tokens=(result.token_usage or {}).get('output_tokens'))
         finally:
             self.pending[candidate.island] -= 1
 
@@ -137,17 +154,29 @@ def request_context(request):
 
 
 def on_request(request):
-    EventLog.current().write('request_started', **request_context(request), endpoint=str(request.url))
+    context = request_context(request)
+    requests = _request_tokens.get(context['candidate_id'])
+    if requests is not None:
+        requests[context['request_id']] = None
+    EventLog.current().write('request_started', **context, endpoint=str(request.url))
 
 
 def on_response(response):
     response.read()  # Nonstreaming: the timestamp includes the complete response body.
     try:
-        completion_id = response.json().get('id')
+        data = response.json()
+        completion_id = data.get('id')
+        output_tokens = (data.get('usage') or {}).get('completion_tokens')
     except (ValueError, AttributeError):
-        completion_id = None
-    EventLog.current().write('request_finished', **request_context(response.request),
-                             completion_id=completion_id, http_status=response.status_code)
+        completion_id = output_tokens = None
+    if type(output_tokens) is not int or output_tokens < 0:
+        output_tokens = None if response.is_success else 0
+    context = request_context(response.request)
+    requests = _request_tokens.get(context['candidate_id'])
+    if requests is not None:
+        requests[context['request_id']] = output_tokens
+    EventLog.current().write('request_finished', **context, completion_id=completion_id,
+                             http_status=response.status_code, output_tokens=output_tokens)
 
 
 class EvoServeLLM(OpenAILLM):
