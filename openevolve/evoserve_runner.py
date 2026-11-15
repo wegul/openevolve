@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 from concurrent.futures import BrokenExecutor
+import json
 import os
 import random
 import uuid
@@ -20,6 +21,7 @@ from openevolve.utils.metrics_utils import safe_numeric_average
 
 from evoserve import EventLog, TaskSpec, run, tags
 from evoserve.state import ArchiveState, Candidate, Program, Result
+from evoserve.pool import notify_inference_done
 
 
 _request_tokens = {}  # Candidate -> request -> output tokens, local to each worker process.
@@ -219,6 +221,13 @@ def on_response(response):
 
 
 class EvoServeLLM(OpenAILLM):
+    async def generate_with_context(self, *args, **kwargs):
+        content = await super().generate_with_context(*args, **kwargs)
+        # Outside the generation retry loop: a notification must never retry inference.
+        if tags.current and 'evoserve_reservation' in tags.current:
+            await notify_inference_done(json.loads(os.environ['EVOSERVE_ALLOCATION']), tags.current)
+        return content
+
     def __init__(self, config):
         super().__init__(config)
         previous = self.client
@@ -254,6 +263,8 @@ class EvoServeLLM(OpenAILLM):
 
 def main(task_dir):
     spec = TaskSpec.load(task_dir)
+    if spec.allocation and spec.allocation.get('release_on_inference'):
+        os.environ['EVOSERVE_ALLOCATION'] = json.dumps(spec.allocation)
     if 'thinking_token_budget' in spec.algorithm:
         os.environ['EVOSERVE_THINKING_TOKEN_BUDGET'] = str(spec.algorithm['thinking_token_budget'])
     initial = 'initial_program.rs' if (spec.workload / 'initial_program.rs').is_file() else 'initial_program.py'
