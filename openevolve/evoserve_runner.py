@@ -62,8 +62,6 @@ def build_config(spec):
         cfg.evaluator.timeout = max(cfg.evaluator.timeout,
                                     int(os.environ['EVOSERVE_EVALUATION_WAIT_SECONDS']))
     options = spec.algorithm
-    if 'num_islands' in options:
-        cfg.database.num_islands = options['num_islands']
     cfg.llm.api_base = spec.endpoint
     cfg.llm.primary_model = spec.served_model_name
     # Workload defaults and the campaign's generation controls apply to every model.
@@ -80,7 +78,7 @@ def build_config(spec):
     return cfg
 
 
-class PoolErrors:
+class CandidateExecutor:
     """Account for candidate usage and surface native executor failures."""
     def __init__(self, executor):
         self.executor, self.error = executor, None
@@ -113,7 +111,7 @@ class OpenEvolveSteps:
         self.evolution.config.evaluator.parallel_evaluations = capacity
         await self.evolution.__aenter__()
         self.controller = self.evolution.parallel_controller
-        self.controller.executor = PoolErrors(self.controller.executor)
+        self.controller.executor = CandidateExecutor(self.controller.executor)
         self.pending = [0] * self.controller.num_islands
         self.next_island = 0
         self.first_iteration = max(1, self.evolution.database.last_iteration + 1)
@@ -121,7 +119,7 @@ class OpenEvolveSteps:
     async def stop(self):
         await self.evolution.__aexit__(None, None, None)
 
-    def first_prompt(self):
+    def build_initial_prompt(self):
         """Preview the starting prompt without sampling parents or advancing search RNG."""
         cfg, db = self.evolution.config, self.evolution.database
         parent = db.programs['initial']
@@ -144,9 +142,9 @@ class OpenEvolveSteps:
         finally:
             random.setstate(state)
 
-    async def first_prompt_tokens(self):
+    async def count_initial_prompt_tokens(self):
         """Use the serving model's renderer; no generation or inference seat is needed."""
-        prompt = self.first_prompt()
+        prompt = self.build_initial_prompt()
         cfg = self.evolution.config.llm
         body = dict(model=cfg.primary_model, messages=[
             dict(role='system', content=prompt['system']), dict(role='user', content=prompt['user'])],
