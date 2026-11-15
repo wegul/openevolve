@@ -3,15 +3,19 @@ import argparse
 import asyncio
 from concurrent.futures import BrokenExecutor
 import os
+import random
 import uuid
 from pathlib import Path
 
 import yaml
+import httpx
 
 from openai import DefaultHttpxClient
 from openevolve import OpenEvolve
 from openevolve.config import Config
 from openevolve.llm.openai import OpenAILLM
+from openevolve.process_parallel import default_prompt_context
+from openevolve.prompt.sampler import PromptSampler
 from openevolve.utils.metrics_utils import safe_numeric_average
 
 from evoserve import EventLog, TaskSpec, run, tags
@@ -116,6 +120,43 @@ class OpenEvolveSteps:
 
     async def stop(self):
         await self.evolution.__aexit__(None, None, None)
+
+    def first_prompt(self):
+        """Preview the starting prompt without sampling parents or advancing search RNG."""
+        cfg, db = self.evolution.config, self.evolution.database
+        parent = db.programs['initial']
+        snapshot = self.controller._create_database_snapshot()
+        selection = default_prompt_context(snapshot, parent.id, cfg.prompt)
+        state = random.getstate()
+        try:
+            if cfg.random_seed is not None:
+                random.seed(cfg.random_seed + self.first_iteration)
+            return PromptSampler(cfg.prompt).build_prompt(
+                current_program=parent.code, parent_program=parent.code, program_metrics=parent.metrics,
+                previous_programs=[snapshot['programs'][pid] for pid in selection['previous_programs']],
+                top_programs=[snapshot['programs'][pid] for pid in selection['top_programs']],
+                inspirations=[], language=cfg.language, evolution_round=self.first_iteration,
+                diff_based_evolution=cfg.diff_based_evolution,
+                program_artifacts=snapshot['artifacts'].get(parent.id),
+                feature_dimensions=snapshot['feature_dimensions'], island_id=0,
+                current_changes_description=(parent.changes_description or cfg.prompt.initial_changes_description)
+                    if cfg.prompt.programs_as_changes_description else None)
+        finally:
+            random.setstate(state)
+
+    async def first_prompt_tokens(self):
+        """Use the serving model's renderer; no generation or inference seat is needed."""
+        prompt = self.first_prompt()
+        cfg = self.evolution.config.llm
+        body = dict(model=cfg.primary_model, messages=[
+            dict(role='system', content=prompt['system']), dict(role='user', content=prompt['user'])],
+            max_tokens=cfg.models[0].max_tokens)
+        if cfg.models[0].reasoning_effort is not None:
+            body['reasoning_effort'] = cfg.models[0].reasoning_effort
+        async with httpx.AsyncClient(timeout=cfg.models[0].timeout) as client:
+            response = await client.post(cfg.api_base.rstrip('/') + '/chat/completions/render', json=body)
+            response.raise_for_status()
+            return len(response.json()['token_ids'])
 
     def archive(self):
         db = self.evolution.database
