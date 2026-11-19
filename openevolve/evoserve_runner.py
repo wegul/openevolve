@@ -263,7 +263,7 @@ class EvoServeLLM(OpenAILLM):
 
 def main(task_dir):
     spec = TaskSpec.load(task_dir)
-    if spec.allocation and spec.allocation.get('release_on_inference'):
+    if spec.allocation is not None:
         os.environ['EVOSERVE_ALLOCATION'] = json.dumps(spec.allocation)
     if 'thinking_token_budget' in spec.algorithm:
         os.environ['EVOSERVE_THINKING_TOKEN_BUDGET'] = str(spec.algorithm['thinking_token_budget'])
