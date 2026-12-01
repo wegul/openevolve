@@ -165,6 +165,11 @@ class OpenEvolveSteps:
         return ArchiveState(tuple(Program(p.id, score_of(p.metrics), p.metadata.get('island'), p.iteration_found, p.id in live)
                                   for p in db.programs.values()), score_of(best.metrics) if best else None)
 
+    def program_metrics(self, program_id):
+        """Evaluator metrics of an archived program (a migrated copy carries its original's), or None; read-only."""
+        program = self.evolution.database.programs.get(program_id)
+        return dict(program.metrics) if program is not None and program.metrics else None
+
     def recombine(self, attempt):
         minimum = min(self.pending)
         island = next((self.next_island + offset) % len(self.pending) for offset in range(len(self.pending))
