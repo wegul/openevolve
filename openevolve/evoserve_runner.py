@@ -3,6 +3,7 @@ import argparse
 import asyncio
 from concurrent.futures import BrokenExecutor
 import json
+import multiprocessing
 import os
 import random
 import uuid
@@ -279,6 +280,8 @@ def main(task_dir):
 
 
 if __name__ == '__main__':
+    # A spawn pool starts workers as candidates are submitted and reuses idle workers.
+    multiprocessing.set_start_method('spawn', force=True)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('task_dir')
     main(parser.parse_args().task_dir)
