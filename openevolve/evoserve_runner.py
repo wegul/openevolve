@@ -23,22 +23,17 @@ from openevolve.utils.metrics_utils import safe_numeric_average
 from evoserve import EventLog, TaskSpec, run, tags
 from evoserve.state import ArchiveState, Candidate, Program, Result
 from evoserve.pool import notify_inference_done
+from evoserve.winner import write_winner
 
 
-_request_tokens = {}  # Candidate -> request -> output tokens, local to each worker process.
+from evoserve.requests import measure_tokens, token_total, on_request, on_response, request_options
 
 
 def execute_with_usage(function, *args, **kwargs):
-    """Return HTTP usage through the native result, including failed generations."""
-    candidate_id = kwargs['tags']['evoserve_candidate']
-    requests = _request_tokens[candidate_id] = {}
-    try:
+    with measure_tokens(kwargs['tags']['evoserve_candidate']) as requests:
         result = function(*args, **kwargs)
-        total = sum(requests.values()) if all(n is not None for n in requests.values()) else None
-        result.token_usage = dict(result.token_usage or {}, output_tokens=total)
+        result.token_usage = dict(result.token_usage or {}, output_tokens=token_total(requests))
         return result
-    finally:
-        del _request_tokens[candidate_id]
 
 
 def score_of(metrics):
@@ -188,42 +183,9 @@ class OpenEvolveSteps:
             return Result(candidate.id, score_of(result.metrics), result.admitted, result.error,
                           result.generation_wall_time_seconds, result.evaluation_time_seconds,
                           result.metrics, result.child.id if result.child else None, result.admitted_at, result.artifacts,
-                          output_tokens=(result.token_usage or {}).get('output_tokens'))
+                          output_tokens=(result.token_usage or {}).get('output_tokens'), parent_id=candidate.parent_id)
         finally:
             self.pending[candidate.island] -= 1
-
-
-def request_context(request):
-    return dict(candidate_id=request.headers['x-evoserve-candidate'],
-                api_call_index=int(request.headers['x-evoserve-call']),
-                transport_retry_index=int(request.headers.get('x-stainless-retry-count', '0')),
-                request_id=request.headers['x-request-id'])
-
-
-def on_request(request):
-    context = request_context(request)
-    requests = _request_tokens.get(context['candidate_id'])
-    if requests is not None:
-        requests[context['request_id']] = None
-    EventLog.current().write('request_started', **context, endpoint=str(request.url))
-
-
-def on_response(response):
-    response.read()  # Nonstreaming: the timestamp includes the complete response body.
-    try:
-        data = response.json()
-        completion_id = data.get('id')
-        output_tokens = (data.get('usage') or {}).get('completion_tokens')
-    except (ValueError, AttributeError):
-        completion_id = output_tokens = None
-    if type(output_tokens) is not int or output_tokens < 0:
-        output_tokens = None if response.is_success else 0
-    context = request_context(response.request)
-    requests = _request_tokens.get(context['candidate_id'])
-    if requests is not None:
-        requests[context['request_id']] = output_tokens
-    EventLog.current().write('request_finished', **context, completion_id=completion_id,
-                             http_status=response.status_code, output_tokens=output_tokens)
 
 
 class EvoServeLLM(OpenAILLM):
@@ -250,10 +212,9 @@ class EvoServeLLM(OpenAILLM):
             self.candidate_id, self.calls = candidate_id, 0
         context = dict(candidate_id=candidate_id, api_call_index=self.calls)
         self.calls += 1
-        request = tags.to_request_kwargs(tags.current)
-        headers = dict(params.get('extra_headers', {}), **request['extra_headers'],
-                       **{'X-EvoServe-Candidate': candidate_id, 'X-EvoServe-Call': str(context['api_call_index'])})
-        body = dict(params.get('extra_body', {}), **request['extra_body'], return_token_ids=True)
+        request = request_options(tags.current, context['api_call_index'])
+        headers = {**params.get('extra_headers', {}), **request['extra_headers']}
+        body = {**params.get('extra_body', {}), **request['extra_body']}
         budget = os.environ.get('EVOSERVE_THINKING_TOKEN_BUDGET')
         if budget is not None:
             body['thinking_token_budget'] = int(budget)
@@ -276,7 +237,11 @@ def main(task_dir):
     initial = 'initial_program.rs' if (spec.workload / 'initial_program.rs').is_file() else 'initial_program.py'
     evolution = OpenEvolve(str(spec.workload / initial), str(spec.workload / 'evaluator.py'),
                            build_config(spec), str(spec.task_dir / 'output'))
-    return asyncio.run(run(OpenEvolveSteps(evolution), spec))
+    results = asyncio.run(run(OpenEvolveSteps(evolution), spec))
+    directory = spec.task_dir / 'output/best'
+    metrics = json.loads((directory / 'best_program_info.json').read_text())['metrics']
+    write_winner(spec.task_dir, directory / f'best_program{evolution.file_extension}', score_of(metrics), metrics)
+    return results
 
 
 if __name__ == '__main__':
