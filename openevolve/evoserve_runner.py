@@ -173,7 +173,8 @@ class OpenEvolveSteps:
         self.next_island = (island + 1) % len(self.pending)
         request = self.controller._prepare_request(self.first_iteration + attempt - 1, island)
         self.pending[island] += 1
-        return Candidate(uuid.uuid4().hex, request.generation_number, island, request.parent_id, request)
+        parent = self.evolution.database.programs[request.parent_id]
+        return Candidate(uuid.uuid4().hex, request.generation_number, parent.metadata.get("island"), parent.id, request)
 
     async def execute(self, candidate, values):
         try:
@@ -185,7 +186,7 @@ class OpenEvolveSteps:
                           result.metrics, result.child.id if result.child else None, result.admitted_at, result.artifacts,
                           output_tokens=(result.token_usage or {}).get('output_tokens'), parent_id=candidate.parent_id)
         finally:
-            self.pending[candidate.island] -= 1
+            self.pending[candidate.payload.target_island] -= 1
 
 
 class EvoServeLLM(OpenAILLM):
